@@ -147,8 +147,9 @@ pub fn build(b: *std.Build) !void {
             .root_module = mod,
         });
     };
-    if (target_is_windows) {
-        const nasm = try b.dependencyLazy("nasm", .{});
+    // Null until NASM is fetched; the build then gets configured again.
+    const nasm_dep = if (target_is_windows) b.lazyDependency("nasm", .{}) else null;
+    if (nasm_dep) |nasm| {
         addNasmObjects(b, libfips.root_module, nasm, ssl_source, nasm_fipsmodule_sources);
     }
     b.installArtifact(libfips);
@@ -183,8 +184,7 @@ pub fn build(b: *std.Build) !void {
             .root_module = mod,
         });
     };
-    if (target_is_windows) {
-        const nasm = try b.dependencyLazy("nasm", .{});
+    if (nasm_dep) |nasm| {
         addNasmObjects(b, libcrypto.root_module, nasm, ssl_source, nasm_crypto_sources);
     }
     b.installArtifact(libcrypto);
