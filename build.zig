@@ -1,8 +1,80 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+/// Assembles `.asm` files into `.obj` files with NASM and adds them to `mod`.
+/// The flags mirror Chromium's `nasm_assemble.gni` for Windows x64.
+fn addNasmObjects(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    nasm_dep: *std.Build.Dependency,
+    source: *std.Build.Dependency,
+    files: []const []const u8,
+) void {
+    const nasm_exe = nasm_dep.path("nasm.exe");
+    for (files) |file| {
+        const run = std.Build.Step.Run.create(b, b.fmt("nasm {s}", .{file}));
+        run.addFileArg2(nasm_exe, .{}); // argv[0]
+        run.addArgs(&.{ "-fwin64", "--reproducible" });
+        // NASM joins the include directory and the file name verbatim, so the
+        // directory needs a trailing separator.
+        run.addDirectoryArg2(source.path("gen"), .{ .prefix = "-I", .suffix = "/" });
+        run.addArg("-o");
+        const obj = run.addOutputFileArg2(b.fmt("{s}.obj", .{file}), .{});
+        run.addFileArg2(source.path(file), .{});
+        mod.addObjectFile(obj);
+    }
+}
+
+/// Linux and macOS on x86_64 and aarch64, and x86_64 Windows with the MSVC ABI.
+fn isSupportedTarget(t: *const std.Target) bool {
+    return switch (t.os.tag) {
+        .linux, .macos => t.cpu.arch == .x86_64 or t.cpu.arch == .aarch64,
+        .windows => t.cpu.arch == .x86_64 and t.abi == .msvc,
+        else => false,
+    };
+}
+
+pub fn build(b: *std.Build) !void {
+    const target = b.standardTargetOptions(.{
+        // Windows is MSVC only.
+        .default_target = if (builtin.os.tag == .windows) .{ .abi = .msvc } else .{},
+    });
     const optimize = b.standardOptimizeOption(.{});
+
+    if (!isSupportedTarget(&target.result)) {
+        std.process.fatal("unsupported target {s}; supported targets are " ++
+            "x86_64/aarch64 Linux, x86_64/aarch64 macOS and x86_64-windows-msvc", .{
+            try target.result.zigTriple(b.allocator),
+        });
+    }
+    const target_is_windows = target.result.os.tag == .windows;
+
+    // `__config_site` and `__assertion_handler`.
+    const libcxx_config = b.option(
+        std.Build.LazyPath,
+        "libcxx_config",
+        "Windows: directory of a custom libc++'s __config_site; needs -Dlibcxx_include",
+    );
+    // The libc++ headers themselves.
+    const libcxx_include = b.option(
+        std.Build.LazyPath,
+        "libcxx_include",
+        "Windows: directory of a custom libc++'s headers; needs -Dlibcxx_config",
+    );
+    const libcxx_flags = b.option(
+        []const []const u8,
+        "libcxx_flags",
+        "Windows: flags for every C++ file, matching how the custom libc++ was compiled",
+    ) orelse &.{};
+    if ((libcxx_config == null) != (libcxx_include == null)) {
+        std.process.fatal("-Dlibcxx_config and -Dlibcxx_include must be given together", .{});
+    }
+    if (libcxx_config == null and libcxx_flags.len != 0) {
+        std.process.fatal("-Dlibcxx_flags needs -Dlibcxx_config and -Dlibcxx_include", .{});
+    }
+    if (libcxx_config != null and !target_is_windows) {
+        std.process.fatal("a custom libc++ is only supported when targeting Windows", .{});
+    }
 
     const force_pic = b.option(
         bool,
@@ -19,11 +91,33 @@ pub fn build(b: *std.Build) void {
         "hidden_visibility",
         "Build the libraries with -fvisibility=hidden",
     ) orelse false;
-    const flags: []const []const u8 = if (hidden_visibility) &.{"-fvisibility=hidden"} else &.{};
-    const pki_flags: []const []const u8 = if (hidden_visibility)
-        &.{ "-fvisibility=hidden", "-D_BORINGSSL_LIBPKI_" }
+    const common_flags: []const []const u8 = &.{"-std=c++23"};
+    // The same definitions upstream's CMakeLists.txt adds on Windows.
+    const windows_flags: []const []const u8 = if (target_is_windows) &.{
+        "-D_HAS_EXCEPTIONS=0",
+        "-DWIN32_LEAN_AND_MEAN",
+        "-DNOMINMAX",
+        "-D_CRT_SECURE_NO_WARNINGS",
+    } else &.{};
+    const visibility_flags: []const []const u8 = if (hidden_visibility)
+        &.{"-fvisibility=hidden"}
     else
-        &.{"-D_BORINGSSL_LIBPKI_"};
+        &.{};
+    const flags = try std.mem.concat(b.allocator, []const u8, &.{
+        common_flags,
+        windows_flags,
+        visibility_flags,
+        libcxx_flags,
+    });
+    const pki_flags = try std.mem.concat(b.allocator, []const u8, &.{
+        flags,
+        &.{"-D_BORINGSSL_LIBPKI_"},
+    });
+
+    // On Windows the C++ standard library is either Microsoft's STL, which
+    // comes with libc, or a custom libc++ (-Dlibcxx_*); everywhere else Zig's
+    // libc++ is linked explicitly.
+    const link_libcpp = !target_is_windows;
 
     const ssl_source = b.dependency("ssl", .{});
 
@@ -31,11 +125,13 @@ pub fn build(b: *std.Build) void {
         const mod = b.createModule(.{
             .target = target,
             .link_libc = true,
-            .link_libcpp = true,
+            .link_libcpp = link_libcpp,
             .optimize = optimize,
             .pic = if (force_pic == true) true else null,
         });
         mod.addIncludePath(ssl_source.path("include"));
+        if (libcxx_config) |dir| mod.addIncludePath(dir);
+        if (libcxx_include) |dir| mod.addIncludePath(dir);
         mod.addCSourceFiles(.{
             .root = ssl_source.path("."),
             .files = fipsmodule_sources,
@@ -51,6 +147,11 @@ pub fn build(b: *std.Build) void {
             .root_module = mod,
         });
     };
+    // Null until NASM is fetched; the build then gets configured again.
+    const nasm_dep = if (target_is_windows) b.lazyDependency("nasm", .{}) else null;
+    if (nasm_dep) |nasm| {
+        addNasmObjects(b, libfips.root_module, nasm, ssl_source, nasm_fipsmodule_sources);
+    }
     b.installArtifact(libfips);
 
     const libcrypto = blk: {
@@ -58,11 +159,13 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .link_libcpp = true,
+            .link_libcpp = link_libcpp,
             .pic = if (force_pic == true) true else null,
         });
         mod.linkLibrary(libfips);
         mod.addIncludePath(ssl_source.path("include"));
+        if (libcxx_config) |dir| mod.addIncludePath(dir);
+        if (libcxx_include) |dir| mod.addIncludePath(dir);
         mod.addCSourceFiles(.{
             .root = ssl_source.path("."),
             .files = crypto_sources,
@@ -73,12 +176,17 @@ pub fn build(b: *std.Build) void {
             .files = generated_crypto_sources,
             .flags = flags,
         });
+        // As in upstream's CMakeLists.txt: the BIO socket code needs Winsock.
+        if (target_is_windows) mod.linkSystemLibrary("ws2_32", .{});
 
         break :blk b.addLibrary(.{
             .name = "crypto",
             .root_module = mod,
         });
     };
+    if (nasm_dep) |nasm| {
+        addNasmObjects(b, libcrypto.root_module, nasm, ssl_source, nasm_crypto_sources);
+    }
     b.installArtifact(libcrypto);
 
     const libssl = blk: {
@@ -86,11 +194,13 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .link_libcpp = true,
+            .link_libcpp = link_libcpp,
             .pic = if (force_pic == true) true else null,
         });
         mod.linkLibrary(libcrypto);
         mod.addIncludePath(ssl_source.path("include"));
+        if (libcxx_config) |dir| mod.addIncludePath(dir);
+        if (libcxx_include) |dir| mod.addIncludePath(dir);
         mod.addCSourceFiles(.{
             .root = ssl_source.path("."),
             .files = ssl_sources,
@@ -123,10 +233,12 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .link_libcpp = true,
+            .link_libcpp = link_libcpp,
             .pic = if (force_pic == true) true else null,
         });
         mod.addIncludePath(ssl_source.path("include"));
+        if (libcxx_config) |dir| mod.addIncludePath(dir);
+        if (libcxx_include) |dir| mod.addIncludePath(dir);
         mod.linkLibrary(libcrypto);
         mod.linkLibrary(libssl);
         mod.addCSourceFiles(.{
@@ -146,12 +258,14 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .link_libcpp = true,
+            .link_libcpp = link_libcpp,
             .pic = if (force_pic == true) true else null,
         });
 
         mod.linkLibrary(libcrypto);
         mod.addIncludePath(ssl_source.path("include"));
+        if (libcxx_config) |dir| mod.addIncludePath(dir);
+        if (libcxx_include) |dir| mod.addIncludePath(dir);
         mod.addCSourceFiles(.{
             .root = ssl_source.path("."),
             .files = pki_sources,
@@ -206,25 +320,6 @@ const pki_sources = &.{
     "pki/verify_error.cc",
     "pki/verify_name_match.cc",
     "pki/verify_signed_data.cc",
-};
-
-const bssl_sources = &.{
-    "tool/args.cc",
-    "tool/ciphers.cc",
-    "tool/client.cc",
-    "tool/const.cc",
-    "tool/digest.cc",
-    "tool/fd.cc",
-    "tool/file.cc",
-    "tool/generate_ech.cc",
-    "tool/generate_ed25519.cc",
-    "tool/genrsa.cc",
-    "tool/pkcs12.cc",
-    "tool/rand.cc",
-    "tool/server.cc",
-    "tool/sign.cc",
-    "tool/tool.cc",
-    "tool/transport_common.cc",
 };
 
 const ssl_sources = &.{
@@ -666,4 +761,30 @@ const generated_crypto_sources = &.{
     "gen/crypto/md5-x86_64-linux.S",
     "third_party/fiat/asm/fiat_curve25519_adx_mul.S",
     "third_party/fiat/asm/fiat_curve25519_adx_square.S",
+};
+
+const nasm_fipsmodule_sources = &.{
+    "gen/bcm/aes-gcm-avx2-x86_64-win.asm",
+    "gen/bcm/aes-gcm-avx512-x86_64-win.asm",
+    "gen/bcm/aesni-gcm-x86_64-win.asm",
+    "gen/bcm/aesni-x86_64-win.asm",
+    "gen/bcm/ghash-ssse3-x86_64-win.asm",
+    "gen/bcm/ghash-x86_64-win.asm",
+    "gen/bcm/p256-x86_64-asm-win.asm",
+    "gen/bcm/p256_beeu-x86_64-asm-win.asm",
+    "gen/bcm/rdrand-x86_64-win.asm",
+    "gen/bcm/rsaz-avx2-win.asm",
+    "gen/bcm/sha1-x86_64-win.asm",
+    "gen/bcm/sha256-x86_64-win.asm",
+    "gen/bcm/sha512-x86_64-win.asm",
+    "gen/bcm/vpaes-x86_64-win.asm",
+    "gen/bcm/x86_64-mont-win.asm",
+    "gen/bcm/x86_64-mont5-win.asm",
+};
+
+const nasm_crypto_sources = &.{
+    "gen/crypto/aes128gcmsiv-x86_64-win.asm",
+    "gen/crypto/chacha-x86_64-win.asm",
+    "gen/crypto/chacha20_poly1305_x86_64-win.asm",
+    "gen/crypto/md5-x86_64-win.asm",
 };

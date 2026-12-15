@@ -2,7 +2,7 @@
     .name = .boringssl,
     .version = "0.1.0",
     .fingerprint = 0x5f0947d2595ed256,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.0",
     .paths = .{
         "build.zig",
         "build.zig.zon",
@@ -11,6 +11,12 @@
         .ssl = .{
             .url = "git+https://github.com/google/boringssl#7c1efd8d6ffb36a57feba44e8c73cf674801f3cb",
             .hash = "N-V-__8AAEhRag6gHL85MNqOxGFtJs5Lu9fK22BDYLMwOJs6",
+        },
+        // Only required on Windows.
+        .nasm = .{
+            .url = "https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip",
+            .hash = "N-V-__8AADGKLQDF9fDWtkVtJA2qbbj2IhvH8d3-RpH0tF1m",
+            .lazy = true,
         },
     },
 }
